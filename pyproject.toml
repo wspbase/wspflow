@@ -1,0 +1,54 @@
+[build-system]
+requires = ["setuptools>=77.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wspflow"
+version = "0.3.0"
+description = "Zero-gradient Weight-Space Programming (WSP) toolkit: compact sparse/low-rank safetensors patches, header-only verification, closed-form neuron compilers, exact last-layer simulation, hook-based causal tests, conflict-aware merging and patch audits."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.9"
+keywords = [
+    "weight-space-programming",
+    "wsp",
+    "mechanistic-interpretability",
+    "model-editing",
+    "safetensors",
+    "pytorch",
+    "llm",
+    "patching",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "torch>=2.1.0",
+    "safetensors>=0.4.0",
+    "huggingface-hub>=0.23.0",
+    "numpy>=1.22",
+]
+
+[project.optional-dependencies]
+transformers = ["transformers>=4.45"]
+mcp = ["mcp>=1.2"]
+all = ["transformers>=4.45", "mcp>=1.2"]
+
+[project.scripts]
+wspflow = "wspflow.cli:main"
+wspflow-mcp = "wspflow.mcp_server:main"
+
+[project.urls]
+Homepage = "https://huggingface.co/wspbase"
+Repository = "https://github.com/wspbase/wspflow"
+Changelog = "https://github.com/wspbase/wspflow/blob/main/CHANGELOG.md"
+
+[tool.setuptools.packages.find]
+where = ["src"]
