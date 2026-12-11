@@ -3,6 +3,7 @@ import os
 import sys
 import tempfile
 import unittest
+import warnings
 from pathlib import Path
 
 import torch
@@ -289,6 +290,28 @@ class TestVerifyDiffStamp(TempDirCase):
         oob = wsp.WeightPatch(deltas={}, sparse_deltas={DOWN: wsp.SparseDelta("cols", torch.tensor([999]), torch.ones(_toy.D, 1), (_toy.D, _toy.DFF))})
         self.assertFalse(wsp.verify_patch(oob, self.base)["ok"])
         self.assertFalse(wsp.verify_patch(wsp.WeightPatch(deltas={DOWN: torch.ones(1)}))["ok"])  # no base at all
+
+    def test_full_checkpoint_mistaken_for_delta(self):
+        from wspflow._shards import Checkpoint
+        ck = Checkpoint(self.base)
+        w = ck.get(ck.resolve(DOWN)).float().clone()
+        w[:, 3] += 0.01  # an "edited checkpoint": full tensor, not a delta
+        path = self.tmp / "edited_full.safetensors"
+        save_file({DOWN: w.contiguous()}, str(path))
+        # (assertWarns scans sys.modules and trips lazy transformers imports when transformers is loaded)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            p = wsp.load_patch(path)
+        self.assertTrue(any(issubclass(w.category, UserWarning) and "no wspflow format metadata" in str(w.message) for w in caught))
+        rep = wsp.verify_patch(p, self.base)
+        self.assertFalse(rep["ok"])
+        self.assertTrue(any("full edited checkpoint" in e for e in rep["errors"]))
+        # a genuine wspflow delta file loads silently and verifies
+        good = wsp.save_patch(self.tmp / "good.safetensors", wsp.WeightPatch(deltas={DOWN: w - ck.get(ck.resolve(DOWN)).float()}))
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            q = wsp.load_patch(good)
+        self.assertTrue(wsp.verify_patch(q, self.base)["ok"])
 
     def test_diff_checkpoints_roundtrip_and_stamp(self):
         sd = {}

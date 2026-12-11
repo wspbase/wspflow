@@ -151,7 +151,7 @@ def orthogonalize_direction(
     rtol: Optional[float] = None,
 ) -> torch.Tensor:
     """Remove every component of `vec` lying in the span of `protect_matrix` ([k, d] rows or one [d] vector):
-    returns `v - Q Qᵀ v` with Q a rank-revealing orthonormal basis (computed in float64 and applied twice —
+    returns `v - Q Qᵀ v` with Q a rank-revealing orthonormal basis (computed in float64 and applied twice;
     "twice is enough" re-orthogonalization), so `<result, p> ≈ 0` for every protected direction p.
 
     Typical use: keep a write direction from moving protected tokens, e.g. remove the `</tool_call>` and
@@ -220,7 +220,7 @@ def compile_onesided_swiglu_neuron(
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Compile a ONE-SIDED detector/suppressor into SwiGLU neuron `neuron_idx` (y = W_down (silu(W_gate x) ⊙ W_up x)).
-    The neuron's previous function is overwritten — pick an idle neuron (`probe.find_idle_neurons`).
+    The neuron's previous function is overwritten; pick an idle neuron (`probe.find_idle_neurons`).
 
     With r = read_dir (centred so <r, anchor> = 0 when `center_read`, unit-variance on `calib_inputs` if given),
     c(x) = <x, anchor>/||anchor||² (≈ 1 for inputs near the anchor, e.g. the mean MLP input), z(x) = <r, x>:

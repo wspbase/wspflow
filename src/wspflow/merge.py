@@ -200,7 +200,7 @@ def merge_patches(
     - "orthogonal": on shared tensors, ΔB is projected off ΔA's principal output subspace
                     (ΔB⊥ = (I − U_A U_Aᵀ) ΔB) so B cannot overwrite what A writes.
     Sparse fast path (default): when both deltas are sparse along the same axis, a parameter-disjoint pair
-    (no shared rows/cols — e.g. two different neurons of one MLP) is merged as an exact sparse union with zero
+    (no shared rows/cols, e.g. two different neurons of one MLP) is merged as an exact sparse union with zero
     conflict (no parameter is written twice; each neuron's write vector is kept intact); in "sum" mode any
     same-axis sparse pair is summed sparsely. Tensors present in only one patch keep their storage kind.
     Set `sparse_fast_path=False` to force the dense projection (also between disjoint neurons).

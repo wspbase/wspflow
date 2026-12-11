@@ -37,7 +37,7 @@ def hook_ablate_neurons(
     token_pos: Optional[int] = None,
 ):
     """Scale MLP neuron activations (the input of `down_proj`) of one layer by `alpha` (0 = zero-ablation) via a
-    forward pre-hook — equivalent to `scale_columns(down_proj, neurons, alpha)` but non-destructive.
+    forward pre-hook; equivalent to `scale_columns(down_proj, neurons, alpha)` but non-destructive.
     `token_pos=None` ablates every position; an int only that position."""
     info = locate_layers(model)[layer_idx]
     if info.down_proj is None:
@@ -189,7 +189,7 @@ def paired_group_bootstrap(
     Paired cluster bootstrap of `metric(edit) − metric(orig)`, resampling whole groups (e.g. all variants of one
     source question) with replacement, so correlated items do not inflate significance.
 
-    metric_fn(scores) or metric_fn(scores, idx) — `idx` are the resampled item indices (use them to index labels,
+    metric_fn(scores) or metric_fn(scores, idx); `idx` are the resampled item indices (use them to index labels,
     e.g. `lambda s, i: roc_auc_score(y[i], s)`). Resamples where the metric raises ValueError (e.g. one class only)
     are skipped and counted. Returns mean_diff (observed), se, ci95 (percentile), z_score, p_value (normal approx.).
     """

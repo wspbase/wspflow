@@ -1,5 +1,70 @@
 # Changelog
 
+## 0.5.0
+
+### Added
+- `wspflow.extract` and `wspflow extract`: zero-disk patch extraction between two checkpoints (local, Hugging Face
+  repo, or `http(s)://` prefix) through byte-range reads of the safetensors headers and the selected tensors only.
+  Sparse rows/cols with a bit-exact check of every written slot, raw-bit `replace` mode, streamed rank-r low-rank
+  extraction (relative L2 error and ULP statistics measured before writing, `--max-rel-error`), `--inspect-only`
+  header comparison with optional byte-window sampling, Hugging Face token from `huggingface_hub.get_token()`
+  (dropped on cross-host redirects), `base_sha256`/`edited_sha256` stamps. `read_header_info` sizes a checkpoint from
+  its headers.
+- `wspflow.patchtools`: `inspect_patch` (kinds, layers, edited scalar counts, stored vs. dense size, optional
+  header-only sizing against a base model) and `diff_patches` (exact entry-level collision check, including rows vs.
+  columns, low-rank supports and replace entries).
+- CLI: `wspflow inspect --base MODEL --table`, and `wspflow diff <patch_a> <patch_b>` (collision report; exit 0 clean,
+  1 conflict). `wspflow diff ... -o OUT` keeps extracting a patch from an edited checkpoint as before.
+- `wspflow.router`: `DynamicSkillRouter` / `SkillSlot` switch registered patches on a live `nn.Module` in place from
+  precomputed raw-bit vectors (keyword or callable triggers, conflict refusal with `on_conflict="priority"` or
+  `allow_pair`, `using()` context manager, `check_restored()`).
+- `tests/test_wspbase_release.py`: loads every live WSPBase `patch.safetensors` and checks metadata, finiteness,
+  `inspect_patch` and pairwise collisions (skipped when the release folder is absent).
+- `tests/conftest.py`: `python -m pytest` tests `src/` even when an older wspflow is installed.
+
+### Fixed
+- `save_patch` re-encoded a `LowRankDelta` as sparse/dense under the default compression. With `compression=None`
+  (the default) low-rank factors, replace bits and sparse deltas now keep their storage and recorded `rel_error`;
+  `"auto"` keeps given low-rank factors when they are the smallest exact encoding; `"lowrank"` keeps them unless a
+  smaller `rank` is requested.
+
+### Changed
+- Docs, comments and generated Patch Cards no longer use em-dashes.
+
+## 0.4.0
+
+### Added
+- **Raw-bit replace storage** (`ReplaceDelta`, patch format `v4`): flat entry indices + the exact IEEE bit patterns
+  (`uint16` for bfloat16/float16, `uint32` for float32). Applying writes those bits, so a patch replays an edited
+  checkpoint byte for byte, including `0.0 → -0.0`, NaN payloads and tiny-for-large swaps that additive float32 deltas
+  drop or round. Supported by `save_patch`/`load_patch`, `apply_patch` (bit-exact rollback), `patched`,
+  `apply_to_hf_model`, `verify_patch` and the SkillBank commands. Only `alpha = 1`; the target dtype must match.
+  `ReplaceDelta.delta_against(base)` gives an additive view for analysis.
+- `diff_checkpoints(..., compression="replace")` / `wspflow diff --compression replace`: bit-level diff that also
+  stamps `edited_sha256`; `verify_patch` replays each replace tensor and checks it against the stamp.
+- `wspflow.wsplab` (`read_wsplab`, `import_wsplab`) and `wspflow import-wsplab`: lossless import of wsplab patches
+  (`manifest.json` + `edit.npz`, optional `patch.json`), with file-digest, base-file and per-tensor SHA-256 checks.
+- `wspflow.skillbank` (`list_skills`, `install_skill`, `remove_skill`) and the `skills`, `install`, `remove` commands:
+  manage several patches inside one HF model directory (`skillbank_manifest.json`, format `wsp-skillbank-v1`) with
+  slot-collision checks, exact per-skill backups and byte-exact removal.
+- `tensor_bytes_sha256(t)`: SHA-256 of a tensor's raw bytes (matches `Checkpoint.tensor_sha256`).
+
+### Changed
+- `tests/test_integration_qwen35.py`:
+  - The Round 1 tests (diff recreation, idle-neuron rank, n769/n614 conflict) now read the Round 1 delta (`WSPFLOW_IT_R1_DELTA`) instead of the release folder. That folder now holds the Round 2 patch, which broke 4 tests.
+  - The release-patch test checks structure and SHA-256 stamps instead of a fixed entry count.
+  - Shard-level tests run without loading the model; `WSPFLOW_IT_SKIP_HEAVY=1` skips the rest.
+
+### Fixed
+- `save_patch` failed (safetensors "tensors share memory") when several `SparseDelta`s shared one index tensor or
+  values were views of one buffer, the natural way to write a multi-neuron patch. Stored tensors are now copied
+  when they share storage.
+
+### Added
+- Safety net for a full edited checkpoint mistaken for a delta (applying it doubles the weights):
+  `load_patch` warns when a file has no wspflow format metadata, and `verify_patch(patch, base)` reports an error
+  when a tensor's "delta" is within 5 % of the base tensor itself.
+
 ## 0.3.0
 
 ### Added

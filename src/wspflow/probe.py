@@ -233,7 +233,7 @@ def find_idle_neurons(
 
     usage[n, j] = |a[n, j]|, or |a[n, j]|·||W_down[:, j]|| when `w_down` is given (actual write magnitude).
     Per neuron: max_abs, rms, mean_abs, active_frac = P(usage > active_threshold · layer RMS usage).
-    `rank_by="max"` (default, conservative: a slot is idle only if it never fires strongly — protects rare
+    `rank_by="max"` (default, conservative: a slot is idle only if it never fires strongly; protects rare
     feature neurons) or "rms". Returns the `top_k` idlest neurons (per layer for 3D input).
     """
     A = mlp_in_acts.detach().float().cpu()
@@ -421,7 +421,7 @@ def simulate_last_layer_mlp(
     is position-wise and nothing but the final norm and the unembedding follows it, the edited logits are exact.
 
     resid_in     [N, d]      residual entering the last MLP sub-block (`capture_decision_activations(..., capture_resid_mid=True)`)
-    mlp_in_orig  [N, d_ff]   original neuron activations (captured `mlp_in`) — unchanged neurons keep these exact values
+    mlp_in_orig  [N, d_ff]   original neuron activations (captured `mlp_in`); unchanged neurons keep these exact values
     mlp_x        [N, d]      normalized MLP input (captured `mlp_x`); or pass `mlp_norm_weight` to compute it from resid_in
     norm_weight  [d]         FINAL norm weight (`qwen35_norm=True` => gain 1+w, else w)
     W_unembed_rows [K, d]    unembedding rows to score; with `token_ids`, pass the FULL unembedding to also get exact

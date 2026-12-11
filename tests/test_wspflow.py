@@ -77,7 +77,7 @@ class TestWSPFlow(unittest.TestCase):
                 str(base_dir / "model.safetensors"),
             )
 
-            # Patch uses causal-LM key prefix (`model.layers.23...`) — must auto-resolve to `model.language_model.layers.23...`!
+            # Patch uses causal-LM key prefix (`model.layers.23...`); must auto-resolve to `model.language_model.layers.23...`!
             delta = torch.zeros(64, 32, dtype=torch.float32)
             delta[10, :] = 0.25
             patch_path = Path(tmp) / "patch.safetensors"

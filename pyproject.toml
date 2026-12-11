@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "wspflow"
-version = "0.3.0"
-description = "Zero-gradient Weight-Space Programming (WSP) toolkit: compact sparse/low-rank safetensors patches, header-only verification, closed-form neuron compilers, exact last-layer simulation, hook-based causal tests, conflict-aware merging and patch audits."
+version = "0.5.0"
+description = "Zero-gradient Weight-Space Programming (WSP) toolkit: compact sparse/low-rank/raw-bit safetensors patches, zero-disk HTTP Range extraction, header-only verification, a runtime skill router, closed-form neuron compilers, exact last-layer simulation, hook-based causal tests, conflict-aware merging and patch audits."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]

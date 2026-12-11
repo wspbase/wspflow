@@ -71,7 +71,7 @@ class Checkpoint:
         if root.is_file():
             files = [root]
         else:
-            files = sorted(root.glob("*.safetensors"))
+            files = sorted(p for p in root.glob("*.safetensors") if not p.name.startswith("._"))
         if not files:
             raise FileNotFoundError(f"No .safetensors files found at {root}")
         self.root = root

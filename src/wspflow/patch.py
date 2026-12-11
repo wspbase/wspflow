@@ -5,9 +5,12 @@ Storage kinds per tensor (all float32, all pickle-free standard safetensors):
   - dense    : the full delta tensor
   - sparse   : row- or column-indexed slices (lossless; a 1-neuron edit of a 44 MB fp32 matrix -> ~13 KB)
   - lowrank  : SVD factors U [m,r], S [r], Vt [r,n] (exact within `lowrank_tol`, or explicitly truncated)
+  - replace  : raw-bit replacement, not a delta: flat entry indices + the exact IEEE bit patterns of the new values
+               (uint16 for bfloat16/float16, uint32 for float32). Replays an edited checkpoint byte for byte,
+               including -0.0, NaN payloads and 1-ULP edits that additive float32 deltas cannot express.
 
-Files written without low-rank tensors use the `wspflow-delta-safetensors-v2` format (readable by wspflow 0.2);
-files containing low-rank tensors are tagged `wspflow-delta-safetensors-v3`.
+Files written without low-rank or replace tensors use the `wspflow-delta-safetensors-v2` format (readable by
+wspflow 0.2); files containing low-rank tensors are tagged `-v3`, files containing replace tensors `-v4`.
 
 Main API:
   save_patch / load_patch / apply_patch / patched (context manager) / verify_patch / diff_checkpoints /
@@ -16,10 +19,12 @@ Main API:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import shutil
 import time
+import warnings
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -38,10 +43,22 @@ COL_VAL_SUFFIX = ".__wsp_cols_val"
 LR_U_SUFFIX = ".__wsp_lr_U"
 LR_S_SUFFIX = ".__wsp_lr_S"
 LR_VT_SUFFIX = ".__wsp_lr_Vt"
+REP_IDX_SUFFIX = ".__wsp_rep_idx"
+REP_BITS_SUFFIX = ".__wsp_rep_bits"
 DEFAULT_PATCH_FILENAME = "patch.safetensors"
 FORMAT_V2 = "wspflow-delta-safetensors-v2"
 FORMAT_V3 = "wspflow-delta-safetensors-v3"
+FORMAT_V4 = "wspflow-delta-safetensors-v4"
 COMPRESSION_MODES = ("auto", "sparse", "lowrank", "dense")
+DIFF_MODES = COMPRESSION_MODES + ("replace",)
+_FLOAT_DTYPES = {"bfloat16": torch.bfloat16, "float16": torch.float16, "float32": torch.float32}
+_INT_VIEW = {torch.bfloat16: torch.int16, torch.float16: torch.int16, torch.float32: torch.int32}
+_UINT_OF = {torch.bfloat16: torch.uint16, torch.float16: torch.uint16, torch.float32: torch.uint32}
+
+
+def tensor_bytes_sha256(t: torch.Tensor) -> str:
+    """SHA-256 of a tensor's raw little-endian bytes (equals `Checkpoint.tensor_sha256` and `numpy.tobytes()` hashes)."""
+    return hashlib.sha256(t.detach().cpu().contiguous().reshape(-1).view(torch.uint8).numpy().tobytes()).hexdigest()
 DEFAULT_LOWRANK_TOL = 1e-6
 
 
@@ -176,10 +193,120 @@ class LowRankDelta:
         return (self.U.numel() + self.S.numel() + self.Vt.numel()) * 4
 
 
-DeltaLike = Union[torch.Tensor, SparseDelta, LowRankDelta]
+@dataclass
+class ReplaceDelta:
+    """Raw-bit replacement of entries of one tensor (not additive).
+
+    `indices` are flat row-major entry indices (int64), or `None` for every entry; `bits` holds the new values' IEEE
+    bit patterns (uint16 for bfloat16/float16, uint32 for float32). Applying writes exactly these bits, so a replace
+    patch reproduces an edited checkpoint byte for byte. The target tensor must have dtype `dtype`; there is no
+    `alpha` (only alpha = 1 is allowed)."""
+
+    indices: Optional[torch.Tensor]
+    bits: torch.Tensor
+    shape: Tuple[int, ...]
+    dtype: str
+
+    def __post_init__(self):
+        if self.dtype not in _FLOAT_DTYPES:
+            raise ValueError(f"ReplaceDelta dtype must be one of {sorted(_FLOAT_DTYPES)}, got {self.dtype!r}")
+        self.shape = tuple(int(x) for x in self.shape)
+        want = _UINT_OF[self.torch_dtype]
+        b = self.bits.detach().cpu().contiguous().reshape(-1)
+        if b.element_size() != torch.empty(0, dtype=want).element_size() or b.is_floating_point() and b.dtype != self.torch_dtype:
+            raise ValueError(f"ReplaceDelta bits must be {str(want).replace('torch.', '')} for {self.dtype}, got {b.dtype}")
+        self.bits = b.view(want)
+        if self.indices is not None:
+            self.indices = self.indices.detach().to(torch.int64).flatten().cpu().contiguous()
+            if self.indices.numel() != self.bits.numel():
+                raise ValueError(f"ReplaceDelta: {self.indices.numel()} indices but {self.bits.numel()} values")
+        elif self.bits.numel() != math.prod(self.shape):
+            raise ValueError(f"ReplaceDelta without indices needs {math.prod(self.shape)} values, got {self.bits.numel()}")
+
+    @property
+    def torch_dtype(self) -> torch.dtype:
+        return _FLOAT_DTYPES[self.dtype]
+
+    @property
+    def num_entries(self) -> int:
+        return int(self.bits.numel())
+
+    @property
+    def flat_indices(self) -> torch.Tensor:
+        return torch.arange(math.prod(self.shape), dtype=torch.int64) if self.indices is None else self.indices
+
+    def values(self) -> torch.Tensor:
+        """The new values in their own dtype (bit-exact view of `bits`)."""
+        return self.bits.view(_INT_VIEW[self.torch_dtype]).view(self.torch_dtype)
+
+    def validate(self) -> None:
+        if self.indices is not None and self.indices.numel():
+            n = math.prod(self.shape)
+            if int(self.indices.min()) < 0 or int(self.indices.max()) >= n:
+                raise ValueError(f"ReplaceDelta indices out of range [0, {n})")
+            if torch.unique(self.indices).numel() != self.indices.numel():
+                raise ValueError("ReplaceDelta indices contain duplicates")
+
+    def check_target(self, t: torch.Tensor, name: str = "") -> None:
+        if tuple(t.shape) != self.shape:
+            raise ValueError(f"{name}: shape {tuple(t.shape)} != replace patch shape {self.shape}")
+        if t.dtype != self.torch_dtype:
+            raise ValueError(f"{name}: tensor dtype {str(t.dtype).replace('torch.', '')} != replace patch dtype {self.dtype} "
+                             "(raw bits only make sense in the dtype they were taken from)")
+
+    def replace_into(self, t: torch.Tensor) -> torch.Tensor:
+        """New tensor equal to `t` with the listed entries set to exactly `bits` (same dtype and device as `t`)."""
+        self.check_target(t)
+        iv = _INT_VIEW[self.torch_dtype]
+        out = t.detach().clone().contiguous()
+        flat = out.view(-1).view(iv)
+        src = self.bits.view(iv).to(out.device)
+        if self.indices is None:
+            flat.copy_(src)
+        else:
+            flat[self.indices.to(out.device)] = src
+        return out
+
+    def delta_against(self, base: torch.Tensor) -> torch.Tensor:
+        """Equivalent float32 additive delta for analysis tools (lossy for -0.0 / NaN; never used to apply)."""
+        return (self.replace_into(base.detach().cpu()).float() - base.detach().cpu().float()).contiguous()
+
+    def scaled(self, alpha: float) -> "ReplaceDelta":
+        if float(alpha) != 1.0:
+            raise ValueError("replace (raw-bit) tensors cannot be scaled; only alpha = 1 is allowed")
+        return ReplaceDelta(None if self.indices is None else self.indices.clone(), self.bits.clone(), self.shape, self.dtype)
+
+    @property
+    def nbytes(self) -> int:
+        return self.bits.numel() * self.bits.element_size() + (0 if self.indices is None else self.indices.numel() * 8)
+
+    @classmethod
+    def from_tensors(cls, base: torch.Tensor, edited: torch.Tensor) -> Optional["ReplaceDelta"]:
+        """Entries whose BITS differ (so -0.0 vs 0.0 and NaN payloads count); `None` if bit-identical."""
+        if base.dtype != edited.dtype or tuple(base.shape) != tuple(edited.shape):
+            raise ValueError(f"replace diff needs equal dtype and shape: base {base.dtype}{tuple(base.shape)} vs "
+                             f"edited {edited.dtype}{tuple(edited.shape)}")
+        if base.dtype not in _INT_VIEW:
+            raise ValueError(f"replace storage supports bfloat16/float16/float32 tensors, not {base.dtype}")
+        iv = _INT_VIEW[base.dtype]
+        b = base.detach().cpu().contiguous().reshape(-1).view(iv)
+        e = edited.detach().cpu().contiguous().reshape(-1).view(iv)
+        idx = torch.nonzero(b != e, as_tuple=False).flatten()
+        if idx.numel() == 0:
+            return None
+        name = str(base.dtype).replace("torch.", "")
+        if idx.numel() * (8 + e.element_size()) >= e.numel() * e.element_size():
+            return cls(None, e.clone(), tuple(base.shape), name)
+        return cls(idx, e[idx].clone(), tuple(base.shape), name)
+
+
+DeltaLike = Union[torch.Tensor, SparseDelta, LowRankDelta, ReplaceDelta]
 
 
 def _dense_of(d: DeltaLike) -> torch.Tensor:
+    if isinstance(d, ReplaceDelta):
+        raise TypeError("this tensor is stored as a raw-bit replacement; its additive delta depends on the base weights "
+                        "(use ReplaceDelta.delta_against(base_tensor))")
     return d.to_dense() if isinstance(d, (SparseDelta, LowRankDelta)) else d.detach().float().cpu().contiguous()
 
 
@@ -193,6 +320,7 @@ class WeightPatch:
     description: str = ""
     metadata: Dict[str, str] = field(default_factory=dict)
     lowrank_deltas: Dict[str, LowRankDelta] = field(default_factory=dict)
+    replace_deltas: Dict[str, ReplaceDelta] = field(default_factory=dict)
 
     @classmethod
     def from_deltas(cls, deltas: Mapping[str, DeltaLike], **kw) -> "WeightPatch":
@@ -202,29 +330,37 @@ class WeightPatch:
         return wp
 
     def set(self, name: str, d: DeltaLike) -> None:
-        for store in (self.deltas, self.sparse_deltas, self.lowrank_deltas):
+        for store in (self.deltas, self.sparse_deltas, self.lowrank_deltas, self.replace_deltas):
             store.pop(name, None)
         if isinstance(d, SparseDelta):
             self.sparse_deltas[name] = d
+        elif isinstance(d, ReplaceDelta):
+            self.replace_deltas[name] = d
         elif isinstance(d, LowRankDelta):
             self.lowrank_deltas[name] = d
         else:
             self.deltas[name] = d.detach().float().cpu()
 
     def all_tensor_names(self) -> List[str]:
-        return sorted(set(self.deltas) | set(self.sparse_deltas) | set(self.lowrank_deltas))
+        return sorted(set(self.deltas) | set(self.sparse_deltas) | set(self.lowrank_deltas) | set(self.replace_deltas))
+
+    @property
+    def has_replace(self) -> bool:
+        return bool(self.replace_deltas)
 
     def storage_of(self, name: str) -> str:
         if name in self.sparse_deltas:
             return f"sparse_{self.sparse_deltas[name].kind}"
         if name in self.lowrank_deltas:
             return "lowrank"
+        if name in self.replace_deltas:
+            return "replace"
         if name in self.deltas:
             return "dense"
         raise KeyError(f"Tensor '{name}' not in patch")
 
     def get(self, name: str) -> DeltaLike:
-        for d in (self.sparse_deltas, self.lowrank_deltas, self.deltas):
+        for d in (self.sparse_deltas, self.lowrank_deltas, self.replace_deltas, self.deltas):
             if name in d:
                 return d[name]
         raise KeyError(f"Tensor '{name}' not in patch")
@@ -248,6 +384,7 @@ class WeightPatch:
             deltas={k: v.detach().float() * float(alpha) for k, v in self.deltas.items()},
             sparse_deltas={k: v.scaled(alpha) for k, v in self.sparse_deltas.items()},
             lowrank_deltas={k: v.scaled(alpha) for k, v in self.lowrank_deltas.items()},
+            replace_deltas={k: v.scaled(alpha) for k, v in self.replace_deltas.items()},
             model_id=self.model_id,
             description=self.description,
             metadata=dict(self.metadata),
@@ -256,7 +393,7 @@ class WeightPatch:
     def validate(self) -> None:
         for name, d in self.items():
             try:
-                if isinstance(d, (SparseDelta, LowRankDelta)):
+                if isinstance(d, (SparseDelta, LowRankDelta, ReplaceDelta)):
                     d.validate()
                 elif not torch.isfinite(d.float()).all():
                     raise ValueError("non-finite values in dense delta")
@@ -268,6 +405,14 @@ class WeightPatch:
         total_changed_bf16 = 0
         tensors = []
         for name, d in self.items():
+            if isinstance(d, ReplaceDelta):
+                n = d.num_entries
+                tensors.append({"name": name, "storage": "replace", "shape": list(d.shape), "dtype": d.dtype,
+                                "bits": str(d.bits.dtype).replace("torch.", ""), "replaced_entries": n,
+                                "all_entries": d.indices is None, "changed_fp32": n, "changed_bf16": n})
+                total_changed_fp32 += n
+                total_changed_bf16 += n
+                continue
             if isinstance(d, SparseDelta):
                 c32, c16, l2 = d.num_nonzero_fp32, d.num_nonzero_bf16, d.norm
                 row = {"name": name, "storage": f"sparse_{d.kind}", "shape": list(d.shape),
@@ -333,6 +478,11 @@ class RollbackHandle:
         for name, kind, idx, vals in self._slice_backups:
             p = self._param_map[name].detach()
             ii = idx.to(p.device)
+            if kind == "flat":  # raw-bit slices: compare bits (-0.0 vs 0.0 counts)
+                iv = _INT_VIEW[p.dtype]
+                cur = p.contiguous().reshape(-1).view(iv)[ii].cpu()
+                out[name] = out.get(name, 0) + int((cur != vals.view(iv)).sum().item())
+                continue
             cur = (p[ii] if kind == "rows" else p[:, ii]).cpu()
             out[name] = out.get(name, 0) + int((cur != vals).sum().item())
         return out
@@ -345,7 +495,10 @@ class RollbackHandle:
             for name, kind, idx, vals in reversed(self._slice_backups):
                 p = self._param_map[name]
                 ii = idx.to(p.device)
-                if kind == "rows":
+                if kind == "flat":
+                    iv = _INT_VIEW[p.dtype]
+                    p.data.view(-1).view(iv)[ii] = vals.to(p.device).view(iv)
+                elif kind == "rows":
                     p.data[ii] = vals.to(device=p.device, dtype=p.dtype)
                 else:
                     p.data[:, ii] = vals.to(device=p.device, dtype=p.dtype)
@@ -465,12 +618,16 @@ def encode_delta(
     """
     if compression not in COMPRESSION_MODES:
         raise ValueError(f"Unknown compression '{compression}'. Use one of {COMPRESSION_MODES}.")
+    if isinstance(d, ReplaceDelta):
+        return d  # raw bits: no re-encoding
     shape = tuple(d.shape)
     dense_cost = int(math.prod(shape)) * 4
     if compression == "dense" or len(shape) != 2:
         return _dense_of(d)
 
     if compression == "lowrank":
+        if isinstance(d, LowRankDelta) and (rank is None or int(rank) >= d.rank):
+            return d  # already low-rank at (or below) the requested rank: keep factors and recorded rel_error
         lr = _to_lowrank(d, rank, lowrank_tol, None)
         if lr is not None and (rank is not None or lr.nbytes < dense_cost):
             return lr
@@ -487,6 +644,8 @@ def encode_delta(
         return sparse if sparse is not None else _dense_of(d)
 
     best_other = min(dense_cost, sparse.nbytes if sparse is not None else dense_cost)
+    if isinstance(d, LowRankDelta) and d.nbytes < best_other and (rank is None or d.rank <= int(rank)):
+        return d  # the given factors are an exact encoding of this delta and the smallest one
     useful_rank = (best_other - 1) // (4 * (shape[0] + shape[1] + 1))
     if rank is not None:
         useful_rank = min(useful_rank, int(rank))
@@ -566,8 +725,16 @@ def _write_patch(path: Union[str, Path], items: Sequence[Tuple[str, DeltaLike]],
     sparse_shapes: Dict[str, List[int]] = {}
     storage: Dict[str, str] = {}
     lr_err: Dict[str, float] = {}
+    replace_meta: Dict[str, Dict[str, Any]] = {}
     for name, d in items:
-        if isinstance(d, SparseDelta):
+        if isinstance(d, ReplaceDelta):
+            d.validate()
+            tensors[name + REP_BITS_SUFFIX] = d.bits
+            if d.indices is not None:
+                tensors[name + REP_IDX_SUFFIX] = d.indices
+            replace_meta[name] = {"shape": list(d.shape), "dtype": d.dtype}
+            storage[name] = "replace"
+        elif isinstance(d, SparseDelta):
             d.validate()
             idx_s, val_s = (ROW_IDX_SUFFIX, ROW_VAL_SUFFIX) if d.kind == "rows" else (COL_IDX_SUFFIX, COL_VAL_SUFFIX)
             tensors[name + idx_s] = d.indices
@@ -599,7 +766,7 @@ def _write_patch(path: Union[str, Path], items: Sequence[Tuple[str, DeltaLike]],
     for stale in ("lowrank_rel_error",):
         meta.pop(stale, None)
     meta.update({
-        "format": FORMAT_V3 if lr_err else FORMAT_V2,
+        "format": FORMAT_V4 if replace_meta else (FORMAT_V3 if lr_err else FORMAT_V2),
         "model_id": model_id,
         "description": description,
         "saved_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
@@ -609,6 +776,10 @@ def _write_patch(path: Union[str, Path], items: Sequence[Tuple[str, DeltaLike]],
     })
     if lr_err:
         meta["lowrank_rel_error"] = json.dumps(lr_err)
+    if replace_meta:
+        meta["replace"] = json.dumps(replace_meta)
+    else:
+        meta.pop("replace", None)
     out = Path(path)
     out.parent.mkdir(parents=True, exist_ok=True)
     st_save_file(tensors, str(out), metadata=meta)
@@ -630,13 +801,17 @@ def save_patch(
     """
     Save a patch as standard `.safetensors` with WSP metadata.
 
-    `compression` defaults to "sparse" (`sparse=True`) or "dense" (`sparse=False`) — the wspflow 0.2 behaviour,
-    whose files stay readable by 0.2. Use "auto" for the smallest exact encoding (may pick low-rank, format v3),
-    or "lowrank" with an explicit `rank` for deliberate (recorded) lossy truncation. See `encode_delta`.
+    With `compression=None` (default) every delta that is already encoded keeps its storage kind: a `LowRankDelta`
+    is written as its U/S/Vt factors (with its recorded `rel_error`), a `ReplaceDelta` as raw bits, a `SparseDelta`
+    as rows/cols. Plain tensors are packed as "sparse" (`sparse=True`) or "dense" (`sparse=False`), the wspflow 0.2
+    behaviour. Pass `compression` explicitly to re-encode everything: "auto" for the smallest exact encoding (keeps
+    given low-rank factors when they are smallest), "lowrank" with an explicit `rank` for deliberate (recorded)
+    lossy truncation, "sparse"/"dense" to expand low-rank factors. See `encode_delta`.
     """
     mode = compression or ("sparse" if sparse else "dense")
     if mode not in COMPRESSION_MODES:
         raise ValueError(f"Unknown compression '{mode}'. Use one of {COMPRESSION_MODES}.")
+    preserve = compression is None
     if isinstance(patch, WeightPatch):
         items = list(patch.items())
         model_id = model_id or patch.model_id
@@ -647,7 +822,8 @@ def save_patch(
         meta = {}
     if not items:
         raise ValueError("Cannot save an empty patch (no modified tensors).")
-    encoded = [(n, encode_delta(d, mode, rank=rank, lowrank_tol=lowrank_tol)) for n, d in items]
+    encoded = [(n, d if preserve and isinstance(d, (LowRankDelta, ReplaceDelta))
+                else encode_delta(d, mode, rank=rank, lowrank_tol=lowrank_tol)) for n, d in items]
     if extra_metadata:
         for k, v in extra_metadata.items():
             meta[str(k)] = v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
@@ -672,14 +848,28 @@ def load_patch(path: Union[str, Path, WeightPatch]) -> WeightPatch:
             ver = int(fmt.rsplit("v", 1)[1])
         except ValueError:
             ver = 0
-        if ver > 3:
-            raise ValueError(f"Patch format '{fmt}' is newer than this wspflow supports (<= v3). Please upgrade.")
+        if ver > 4:
+            raise ValueError(f"Patch format '{fmt}' is newer than this wspflow supports (<= v4). Please upgrade.")
+
+    elif not any(k.endswith((ROW_IDX_SUFFIX, COL_IDX_SUFFIX, LR_U_SUFFIX, REP_BITS_SUFFIX)) for k in raw):
+        warnings.warn(f"{local_path}: no wspflow format metadata; every tensor is read as a DELTA. If this file is a full "
+                      "edited checkpoint, convert it with wspflow.diff_checkpoints(base, edited) first "
+                      "(verify_patch(..., base) detects this case).", UserWarning, stacklevel=2)
 
     sparse_shapes = json.loads(meta.get("sparse_shapes", "{}") or "{}")
     lr_err = json.loads(meta.get("lowrank_rel_error", "{}") or "{}")
+    rep_meta = json.loads(meta.get("replace", "{}") or "{}")
     wp = WeightPatch(deltas={}, model_id=meta.get("model_id", ""), description=meta.get("description", ""), metadata=meta)
     consumed = set()
     for k in list(raw):
+        if k.endswith(REP_BITS_SUFFIX):
+            base = k[: -len(REP_BITS_SUFFIX)]
+            if base not in rep_meta:
+                raise ValueError(f"Corrupt replace entry for '{base}' (missing shape/dtype metadata)")
+            idx = raw.get(base + REP_IDX_SUFFIX)
+            wp.replace_deltas[base] = ReplaceDelta(idx, raw[k], tuple(rep_meta[base]["shape"]), rep_meta[base]["dtype"])
+            consumed.update({k, base + REP_IDX_SUFFIX})
+            continue
         for idx_s, val_s, kind in ((ROW_IDX_SUFFIX, ROW_VAL_SUFFIX, "rows"), (COL_IDX_SUFFIX, COL_VAL_SUFFIX, "cols")):
             if k.endswith(idx_s):
                 base = k[: -len(idx_s)]
@@ -724,6 +914,8 @@ def apply_patch(
     """
     wp = load_patch(patch)
     wp.validate()
+    if wp.has_replace and float(alpha) != 1.0:
+        raise ValueError("patch contains raw-bit replace tensors; only alpha = 1 is allowed")
     param_map = dict(model.named_parameters())
     resolved: Dict[str, str] = {}
     missing = []
@@ -745,6 +937,14 @@ def apply_patch(
         for pk, mk in resolved.items():
             p = param_map[mk]
             d = wp.get(pk)
+            if isinstance(d, ReplaceDelta):
+                d.check_target(p, mk)
+                iv = _INT_VIEW[p.dtype]
+                flat = p.data.view(-1)
+                ii = d.flat_indices
+                slices.append((mk, "flat", ii.clone(), flat[ii.to(p.device)].detach().cpu().clone()))
+                flat.view(iv)[ii.to(p.device)] = d.bits.view(iv).to(p.device)
+                continue
             if isinstance(d, SparseDelta):
                 ii = d.indices.to(p.device)
                 cur = (p.data[ii] if d.kind == "rows" else p.data[:, ii]).detach().cpu().clone()
@@ -763,7 +963,7 @@ def apply_patch(
 
 @contextmanager
 def patched(model: torch.nn.Module, patch: Union[WeightPatch, str, Path], alpha: float = 1.0, strict: bool = True):
-    """`with patched(model, patch, alpha=0.5) as handle: ...` — applies the patch and always rolls it back
+    """`with patched(model, patch, alpha=0.5) as handle: ...`: applies the patch and always rolls it back
     (bit-exact), even if the body raises."""
     handle = apply_patch(model, patch, alpha=alpha, strict=strict)
     try:
@@ -799,6 +999,9 @@ def verify_patch(
     ck = Checkpoint.from_model(base_id)
     report["base_dir"] = str(ck.root)
     stamps = json.loads(wp.metadata.get("base_sha256", "{}") or "{}")
+    edited_stamps = json.loads(wp.metadata.get("edited_sha256", "{}") or "{}")
+    if wp.has_replace and float(alpha) != 1.0:
+        report["errors"].append("patch contains raw-bit replace tensors; only alpha = 1 is allowed")
     tot32 = tot_eff = 0
     for name, d in wp.items():
         row: Dict[str, Any] = {"name": name, "storage": wp.storage_of(name), "shape": list(d.shape)}
@@ -814,12 +1017,36 @@ def verify_patch(
             report["errors"].append(f"{name}: shape {tuple(d.shape)} != base {tuple(bshape)}")
             continue
         try:
-            if isinstance(d, (SparseDelta, LowRankDelta)):
+            if isinstance(d, (SparseDelta, LowRankDelta, ReplaceDelta)):
                 d.validate()
             elif not torch.isfinite(d.float()).all():
                 raise ValueError("non-finite values in dense delta")
         except ValueError as e:
             report["errors"].append(f"{name}: {e}")
+            continue
+        if isinstance(d, ReplaceDelta):
+            if bdtype != d.torch_dtype:
+                report["errors"].append(f"{name}: replace patch dtype {d.dtype} != base dtype {row['base_dtype']}")
+                continue
+            base_t = ck.get(key)
+            iv = _INT_VIEW[bdtype]
+            old = base_t.contiguous().reshape(-1).view(iv)[d.flat_indices]
+            eff = int((old != d.bits.view(iv)).sum().item())
+            row.update({"replaced_entries": d.num_entries, "changed_fp32": d.num_entries, "changed_effective": eff})
+            tot32 += d.num_entries
+            tot_eff += eff
+            if eff == 0:
+                report["warnings"].append(f"{name}: every replaced entry already has these bits in the base (no-op tensor)")
+            want = stamps.get(name, stamps.get(key))
+            if want is not None:
+                row["base_sha256_ok"] = ck.tensor_sha256(key) == want
+                if not row["base_sha256_ok"]:
+                    report["errors"].append(f"{name}: base tensor SHA-256 mismatch (patch was made against a different base revision)")
+            want_e = edited_stamps.get(name, edited_stamps.get(key))
+            if want_e is not None:
+                row["edited_sha256_ok"] = tensor_bytes_sha256(d.replace_into(base_t)) == want_e
+                if not row["edited_sha256_ok"]:
+                    report["errors"].append(f"{name}: replayed tensor SHA-256 != recorded edited_sha256")
             continue
         if isinstance(d, SparseDelta):
             idx = d.indices.tolist()
@@ -836,6 +1063,14 @@ def verify_patch(
             report["errors"].append(f"{name}: every delta rounds away in {row['base_dtype']} at alpha={alpha} (no-op tensor)")
         elif c32 and eff < 0.5 * c32:
             report["warnings"].append(f"{name}: only {eff}/{c32} changed values survive {row['base_dtype']} rounding")
+        # a full edited checkpoint mistaken for a delta: Δ ≈ W, so applying it roughly doubles the weights
+        bn = float(base_vals.float().norm())
+        if bn > 0 and c32:
+            rel_to_base = float((vals.float() - base_vals.float()).norm()) / bn
+            row["delta_rel_norm"] = round(float(vals.float().norm()) / bn, 6)
+            if rel_to_base < 0.05:
+                report["errors"].append(f"{name}: delta ≈ base tensor (‖Δ−W‖/‖W‖ = {rel_to_base:.3g}); this looks like a full "
+                                        "edited checkpoint, not a delta; convert it with diff_checkpoints(base, edited)")
         want = stamps.get(name, stamps.get(key))
         if want is not None:
             got = ck.tensor_sha256(key)
@@ -885,8 +1120,15 @@ def diff_checkpoints(
     Unchanged tensors are dropped; entries with |Δ| <= atol are zeroed (atol=0: exact).
     With `stamp_base=True` the SHA-256 of every touched base tensor is recorded so that `verify_patch` can later
     prove the patch is applied to the very same base weights.
+
+    `compression="replace"` stores raw bits instead of deltas: every entry whose bits differ (including -0.0 vs 0.0
+    and NaN payloads) is recorded with its exact new bit pattern, plus the edited tensor's SHA-256
+    (`edited_sha256`), so `verify_patch` can prove a byte-exact replay. The edited tensors must have the base dtype.
     """
+    if compression not in DIFF_MODES:
+        raise ValueError(f"Unknown compression '{compression}'. Use one of {DIFF_MODES}.")
     ck = Checkpoint.from_model(base_model)
+    edited_stamps: Dict[str, str] = {}
     wp = WeightPatch(deltas={}, model_id=model_id or str(base_model), description=description)
     stamps: Dict[str, str] = {}
     skipped: List[str] = []
@@ -899,6 +1141,17 @@ def diff_checkpoints(
             continue
         if tuple(ck.shape(key)) != tuple(t.shape):
             raise ValueError(f"Shape mismatch for '{name}': edited {tuple(t.shape)} vs base {ck.shape(key)}")
+        if compression == "replace":
+            if atol != 0:
+                raise ValueError("compression='replace' is exact by construction; atol must be 0")
+            rd = ReplaceDelta.from_tensors(ck.get(key), t.detach().cpu())
+            if rd is None:
+                continue
+            wp.set(name, rd)
+            edited_stamps[name] = tensor_bytes_sha256(t)
+            if stamp_base:
+                stamps[name] = ck.tensor_sha256(key)
+            continue
         diff = t.detach().float().cpu() - ck.get(key).float()
         if atol > 0:
             diff = torch.where(diff.abs() > atol, diff, torch.zeros_like(diff))
@@ -913,6 +1166,8 @@ def diff_checkpoints(
     wp.metadata["diff_atol"] = str(atol)
     if stamps:
         wp.metadata["base_sha256"] = json.dumps(stamps)
+    if edited_stamps:
+        wp.metadata["edited_sha256"] = json.dumps(edited_stamps)
     if skipped:
         wp.metadata["diff_skipped"] = json.dumps(skipped)
     for k, v in (extra_metadata or {}).items():
@@ -963,6 +1218,8 @@ def apply_to_hf_model(
     """
     wp = load_patch(patch)
     wp.validate()
+    if wp.has_replace and float(alpha) != 1.0:
+        raise ValueError("patch contains raw-bit replace tensors; only alpha = 1 is allowed")
     base_id = base_model or wp.model_id
     if not base_id:
         raise ValueError("Base model not specified and patch metadata has no 'model_id'.")
@@ -972,7 +1229,7 @@ def apply_to_hf_model(
 
     shard_files: List[Path] = []
     for item in base_path.iterdir():
-        if item.is_file():
+        if item.is_file() and not item.name.startswith("._"):
             if item.suffix == ".safetensors":
                 shard_files.append(item)
             else:
@@ -1001,7 +1258,10 @@ def apply_to_hf_model(
             d = wp.get(pn)
             if tuple(d.shape) != tuple(orig_t.shape):
                 raise ValueError(f"Shape mismatch on '{sk}': patch {tuple(d.shape)} vs base {tuple(orig_t.shape)}")
-            if isinstance(d, SparseDelta):
+            if isinstance(d, ReplaceDelta):
+                d.check_target(orig_t, sk)
+                new = d.replace_into(orig_t)
+            elif isinstance(d, SparseDelta):
                 new = orig_t.clone()
                 if d.kind == "rows":
                     new[d.indices] = _add(orig_t[d.indices], d.values, alpha).to(orig_t.dtype)
